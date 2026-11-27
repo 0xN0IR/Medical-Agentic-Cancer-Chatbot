@@ -21,6 +21,7 @@ class Settings(BaseSettings):
 
     pinecone_index_name: str = "cancer-agent-demo"
     gemini_chat_model: str = "gemini-3.5-flash-lite"
+    response_mode: str = "concise"  # "concise" (4-5 sentences) | "detailed" (full structured guide)
     gemini_embedding_model: str = "models/gemini-embedding-001"
 
     api_token: str = ""

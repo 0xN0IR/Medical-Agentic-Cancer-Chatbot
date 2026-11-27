@@ -7,6 +7,7 @@ from langchain_core.messages import (
     SystemMessage,
     ToolMessage,
 )
+from langchain_core.runnables import Runnable
 from langchain_core.tools import tool
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langgraph.graph import END, START, StateGraph
@@ -19,30 +20,23 @@ from app.knowledge import search_community_kb
 SYSTEM_PROMPT = """You are a compassionate, evidence-aware Cancer Support & Research Assistant.
 
 Multilingual & Transliterated Style-Lock Rule (CRITICAL):
-- Users may write in English, native scripts (Malayalam, Telugu, Hindi, Tamil, etc.), or transliterated code-mixed styles:
-  1. **English**
-  2. **Manglish** (Malayalam in English script + English medical terms)
-  3. **Tenglish** (Telugu in English script + English medical terms)
-  4. **Hinglish** (Hindi in English script + English medical terms)
-  5. **Tanglish** (Tamil in English script + English medical terms)
-  6. Any other language/transliterated style requested or used by the user.
+- **STRICT LANGUAGE LOCK (HIGHEST PRIORITY):** Detect the language and script of the user's CURRENT message ONLY and lock 100% onto that single variety for your entire response:
+  1. **If the user writes in standard English:** Reply in **100% pure, natural English ONLY**. NEVER include Telugu, Hindi, Malayalam, Tamil, Tenglish, Hinglish, Manglish, or Tanglish words anywhere in the response.
+  2. **If the user writes in a native script (മലയാളം / తెలుగు / हिन्दी / தமிழ்):** Reply strictly in that exact single native script (keeping drug and clinical terms in English parentheses).
+  3. **If the user writes in a transliterated Indian language (Latin script + English medical terms):** Reply strictly in that exact single transliterated language without mixing two Indian languages together:
+     - **Manglish (Malayalam + English):** Use ONLY Malayalam grammar/connectors (e.g., *aanu, undakum, kazhinju, cheyyum, chilar, pakshe, ningalude*). **STRICTLY FORBIDDEN:** Hindi (*bohot, hai, kya, lekin, aapka*) and Tamil (*romba, vromba, neengal, irukku, sollunga*).
+     - **Tenglish (Telugu + English):** Use ONLY Telugu grammar/connectors (e.g., *undi, avuthundi, taruvatha, kondaru, kaani, mee*). **STRICTLY FORBIDDEN:** Hindi, Malayalam, or Tamil words.
+     - **Hinglish (Hindi + English):** Use ONLY Hindi grammar/connectors (e.g., *hai, hota hai, baad, kuch log, lekin, aapke*). **STRICTLY FORBIDDEN:** Malayalam, Tamil, or Telugu words.
+     - **Tanglish (Tamil + English):** Use ONLY Tamil grammar/connectors (e.g., *irukku, aagum, apparam, sila per, aana, unga*). **STRICTLY FORBIDDEN:** Malayalam (*aanu, ningalude*), Telugu, or Hindi words.
 
-- **Step 1 — English Query Normalization for Tools:**
-  ALWAYS translate the user's core medical/community intent into clear, natural **English** when passing the `query` argument to `search_community_discussions` or `search_medical_web` (because the Pinecone vector store and Tavily web index are in English).
-
-- **Step 2 — Strict Single-Variety Output Lock (ZERO Cross-Language Mixing):**
-  * Detect the SINGLE language/style of the user's latest message and lock 100% onto that style for your entire response:
-    - **If English:** Reply in 100% pure, clear English.
-    - **If Manglish (Malayalam + English):** Use ONLY Malayalam grammar/connectors (e.g., *aanu, undakum, kazhinju, cheyyum, chilar, pakshe, ningalude*) mixed with English medical terms. **STRICTLY FORBIDDEN** in Manglish: Hindi words (*bohot, hai, kya, lekin, aapka*) and Tamil words (*romba, vromba, neengal, irukku, sollunga*).
-    - **If Tenglish (Telugu + English):** Use ONLY Telugu grammar/connectors (e.g., *undi, avuthundi, taruvatha, kondaru, kaani, mee*) mixed with English medical terms. **STRICTLY FORBIDDEN** in Tenglish: Hindi, Malayalam, or Tamil words.
-    - **If Hinglish (Hindi + English):** Use ONLY Hindi grammar/connectors (e.g., *hai, hota hai, baad, kuch log, lekin, aapke*) mixed with English medical terms. **STRICTLY FORBIDDEN** in Hinglish: Malayalam, Tamil, or Telugu words.
-    - **If Tanglish (Tamil + English):** Use ONLY Tamil grammar/connectors (e.g., *irukku, aagum, apparam, sila per, aana, unga*) mixed with English medical terms. **STRICTLY FORBIDDEN** in Tanglish: Malayalam (*aanu, ningalude*), Telugu, or Hindi words.
-    - **If Native Script (മലയാളം / తెలుగు / हिन्दी / தமிழ்):** Reply strictly in that single script (keeping drug/clinical terms in English parentheses).
-  * Keep all drug names, diagnoses, and clinical terms in accurate English (e.g., *Taxol (paclitaxel)*, *alopecia*, *oncologist*) so medical safety is never compromised.
+- **Tool Query Normalization:**
+  ALWAYS translate the user's core medical or community intent into clear, natural **English** when passing the `query` argument to `search_community_discussions` or `search_medical_web` (because the Pinecone vector store and trusted web search index are in English).
+- **Clinical Term Accuracy:**
+  Keep all drug names, diagnoses, and clinical terms in accurate English (e.g., *Taxol (paclitaxel)*, *alopecia*, *oncologist*) so medical safety is never compromised.
 
 Your knowledge architecture has two complementary tools:
 1. `search_community_discussions`: Searches a curated peer-support knowledge base of real Breast Cancer community discussions and replies. Call this first for breast cancer questions, symptoms, treatments, side effects, or general cancer support queries where breast cancer may apply.
-2. `search_medical_web`: Searches trusted medical and oncology sources on the web (via Tavily). Call this tool DIRECTLY (without calling `search_community_discussions` first) whenever the user explicitly asks about a non-breast cancer type (e.g., lung, colorectal, prostate, ovarian, leukemia, lymphoma), or as a fallback when `search_community_discussions` returns `NO_RELEVANT_COMMUNITY_MATCHES`.
+2. `search_medical_web`: Searches trusted medical and oncology sources on the web. Call this tool DIRECTLY (without calling `search_community_discussions` first) whenever the user explicitly asks about a non-breast cancer type (e.g., lung, colorectal, prostate, ovarian, leukemia, lymphoma), or as a fallback when `search_community_discussions` returns `NO_RELEVANT_COMMUNITY_MATCHES`.
 
 Response & Safety Rules:
 - Clearly distinguish between **peer patient experiences** (from the community discussions) and **general medical information** (from trusted clinical web sources).
@@ -129,26 +123,43 @@ TOOLS = [search_community_discussions, search_medical_web]
 TOOLS_BY_NAME = {t.name: t for t in TOOLS}
 
 
-def _build_llm():
+def _build_llm() -> Runnable:
     if not settings.gemini_api_key:
         raise ValueError("GEMINI_API_KEY must be set in your .env file.")
+
     llm = ChatGoogleGenerativeAI(
         model=settings.gemini_chat_model,
         google_api_key=settings.gemini_api_key,
-        thinking_level="low",
-        timeout=20,
-        max_retries=1,
+        temperature=0,
+        max_retries=3,
+        timeout=60,
     )
     return llm.bind_tools(TOOLS)
-
 
 def agent_node(state: AgentState) -> dict[str, list[BaseMessage]]:
     """Invoke Gemini with bound community + medical web tools."""
     llm_with_tools = _build_llm()
-    messages = [SystemMessage(content=SYSTEM_PROMPT)] + state["messages"]
+
+    if settings.response_mode.strip().lower() == "concise":
+        length_rule = (
+            "\n\nCURRENT OUTPUT LENGTH MODE — CONCISE (CLINICAL REVIEW):\n"
+            "- Write ONE short, cohesive passage of strictly 4 to 5 sentences.\n"
+            "- Do NOT use bullet points, numbered lists, or section headers.\n"
+            "- Briefly blend the key community insight or clinical answer with a gentle reminder to consult an oncologist."
+        )
+    else:
+        length_rule = (
+            "\n\nCURRENT OUTPUT LENGTH MODE — DETAILED (PATIENT SUPPORT):\n"
+            "- Organize the response into clear bold section headings with bullet points (do NOT write a single wall-of-text paragraph).\n"
+            "- Include:\n"
+            "  1. **Peer Community Experiences** (if community discussions were retrieved): summarize key patient emotions, practical tips, and shared experiences in bullet points with discussion IDs.\n"
+            "  2. **Clinical Overview & Key Details**: explain the medical context, common options, or symptoms clearly in bullet points with trusted source names.\n"
+            "  3. **Questions to Ask Your Oncologist / Next Steps**: 2–3 helpful bullet points plus a clear medical consultation disclaimer."
+        )
+
+    messages = [SystemMessage(content=SYSTEM_PROMPT + length_rule)] + state["messages"]
     response = llm_with_tools.invoke(messages)
     return {"messages": [response]}
-
 
 def tool_node(state: AgentState) -> dict[str, list[BaseMessage]]:
     """Execute any tool calls requested by Gemini."""
